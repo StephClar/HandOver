@@ -206,3 +206,71 @@ def create_booking(
         "rent_rupees": booking.rent_paise / 100,
         "deposit_rupees": booking.deposit_paise / 100,
     }
+    
+@app.post("/bookings/{booking_id}/pay")
+def pay_booking(
+    booking_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    # Lock the booking row so two simultaneous "pay" clicks cannot both run
+    booking = (
+        db.query(Booking).filter(Booking.id == booking_id).with_for_update().first()
+    )
+    if not booking or booking.renter_id != current_user.id:
+        raise HTTPException(404, "Booking not found")
+    if booking.status != "requested":
+        raise HTTPException(409, f"Booking is already {booking.status}")
+
+    wallet = get_wallet(db, current_user.id)
+    escrow = get_system_account(db, "escrow")
+    deposit_hold = get_system_account(db, "deposit_hold")
+    total = booking.rent_paise + booking.deposit_paise
+
+    entries = [(wallet.id, -total), (escrow.id, booking.rent_paise)]
+    if booking.deposit_paise > 0:
+        entries.append((deposit_hold.id, booking.deposit_paise))
+
+    try:
+        post_transaction(
+            db, "booking_payment", entries,
+            idempotency_key=f"booking-payment:{booking.id}",
+            booking_id=booking.id,
+        )
+        booking.status = "confirmed"
+        db.commit()
+    except LedgerError as e:
+        db.rollback()
+        raise HTTPException(400, str(e))
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "Payment already processed")
+
+    return {
+        "booking_id": booking.id,
+        "status": booking.status,
+        "paid_rupees": total / 100,
+        "wallet_balance_rupees": get_balance(db, wallet.id) / 100,
+    }
+
+
+@app.get("/bookings/mine")
+def my_bookings(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    bookings = (
+        db.query(Booking)
+        .filter(Booking.renter_id == current_user.id)
+        .order_by(Booking.id.desc())
+        .all()
+    )
+    return [
+        {
+            "id": b.id, "item_id": b.item_id, "status": b.status,
+            "start_date": b.start_date, "end_date": b.end_date,
+            "rent_rupees": b.rent_paise / 100,
+            "deposit_rupees": b.deposit_paise / 100,
+        }
+        for b in bookings
+    ]
