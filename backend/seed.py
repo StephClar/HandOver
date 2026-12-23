@@ -1,4 +1,5 @@
 import random
+from security import hash_password
 from datetime import date, timedelta
 from faker import Faker
 from sqlalchemy import text
@@ -33,9 +34,10 @@ CENTER_LAT, CENTER_LNG = 13.0827, 80.2707  # central Chennai
 db = SessionLocal()
 db.execute(text("TRUNCATE bookings, items, users RESTART IDENTITY CASCADE"))
 
+mock_password_hash = hash_password("password123")
 users = [
     User(name=fake.name(), email=f"user{i}@test.com",
-         password_hash="mock-hash", phone=fake.phone_number(),
+         password_hash=mock_password_hash, phone=fake.phone_number(),
          is_verified=True)
     for i in range(1, 7)
 ]
