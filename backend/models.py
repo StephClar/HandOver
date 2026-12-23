@@ -39,3 +39,30 @@ class Booking(Base):
     rent_paise: Mapped[int]
     deposit_paise: Mapped[int]
     created_at: Mapped[datetime] = mapped_column(server_default="now()")
+    
+class Account(Base):
+    __tablename__ = "accounts"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    user_id: Mapped[int | None] = mapped_column(ForeignKey("users.id"))
+    kind: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(server_default="now()")
+
+class LedgerTransaction(Base):
+    __tablename__ = "ledger_transactions"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    kind: Mapped[str]
+    booking_id: Mapped[int | None] = mapped_column(ForeignKey("bookings.id"))
+    idempotency_key: Mapped[str]
+    created_at: Mapped[datetime] = mapped_column(server_default="now()")
+
+class LedgerEntry(Base):
+    __tablename__ = "ledger_entries"
+    id: Mapped[int] = mapped_column(primary_key=True)
+    transaction_id: Mapped[int] = mapped_column(ForeignKey("ledger_transactions.id"))
+    account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"))
+    amount_paise: Mapped[int]
+    created_at: Mapped[datetime] = mapped_column(server_default="now()")    
+    
+    
+    
+    

@@ -1,10 +1,11 @@
 import random
-from security import hash_password
 from datetime import date, timedelta
 from faker import Faker
 from sqlalchemy import text
 from database import SessionLocal
-from models import User, Item, Booking
+from models import User, Item, Booking, Account
+from security import hash_password
+from ledger import post_transaction, get_wallet, get_system_account
 
 fake = Faker("en_IN")
 random.seed(42)
@@ -32,7 +33,10 @@ AREAS = ["Mylapore", "Adyar", "T Nagar", "Guindy", "Anna Nagar", "Velachery"]
 CENTER_LAT, CENTER_LNG = 13.0827, 80.2707  # central Chennai
 
 db = SessionLocal()
-db.execute(text("TRUNCATE bookings, items, users RESTART IDENTITY CASCADE"))
+db.execute(text(
+    "TRUNCATE ledger_entries, ledger_transactions, accounts, "
+    "bookings, items, users RESTART IDENTITY CASCADE"
+))
 
 mock_password_hash = hash_password("password123")
 users = [
@@ -43,6 +47,13 @@ users = [
 ]
 db.add_all(users)
 db.flush()  # this makes Postgres assign the ids
+
+# System accounts and one wallet per user
+for kind in ("escrow", "deposit_hold", "platform_revenue", "sandbox_funding"):
+    db.add(Account(kind=kind))
+for u in users:
+    db.add(Account(user_id=u.id, kind="wallet"))
+db.flush()
 
 items = []
 for title, cat, size, price, deposit in CATALOG:
@@ -71,6 +82,16 @@ for i, item in enumerate(items[:6]):
         deposit_paise=item.deposit_paise,
     ))
 
+# Sandbox money: Rs 5000 for every user, through the ledger
+funding = get_system_account(db, "sandbox_funding")
+for u in users:
+    wallet = get_wallet(db, u.id)
+    post_transaction(
+        db, "sandbox_topup",
+        [(funding.id, -500000), (wallet.id, 500000)],
+        idempotency_key=f"seed-topup-{u.id}",
+    )
+
 db.commit()
 db.close()
-print("Seeded 6 users, 15 items, 6 bookings")
+print("Seeded 6 users, 15 items, 6 bookings, 6 funded wallets")

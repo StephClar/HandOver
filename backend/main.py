@@ -1,16 +1,21 @@
 from datetime import date
+from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.security import OAuth2PasswordRequestForm
-from security import hash_password, verify_password, create_token, get_current_user
-from fastapi import FastAPI, Depends, HTTPException
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from sqlalchemy import text, and_, exists
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 from database import engine, get_db
-from models import Item, Booking, User
+from models import Item, Booking, User, Account
+from security import hash_password, verify_password, create_token, get_current_user
+from ledger import (
+    LedgerError, post_transaction, get_balance, get_wallet, get_system_account,
+)
 
 app = FastAPI(title="HandOver")
 
+
+# ---------- Health ----------
 
 @app.get("/health")
 def health():
@@ -18,6 +23,8 @@ def health():
         conn.execute(text("SELECT 1"))
     return {"status": "ok", "database": "connected"}
 
+
+# ---------- Items ----------
 
 @app.get("/items")
 def list_items(db: Session = Depends(get_db)):
@@ -70,6 +77,8 @@ def search_items(
     ]
 
 
+# ---------- Auth ----------
+
 class RegisterRequest(BaseModel):
     name: str
     email: str
@@ -85,6 +94,8 @@ def register(req: RegisterRequest, db: Session = Depends(get_db)):
         raise HTTPException(409, "Email already registered")
     user = User(name=req.name, email=email, password_hash=hash_password(req.password))
     db.add(user)
+    db.flush()
+    db.add(Account(user_id=user.id, kind="wallet"))
     db.commit()
     return {"id": user.id, "email": user.email}
 
@@ -95,6 +106,58 @@ def login(form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get
     if not user or not verify_password(form.password, user.password_hash):
         raise HTTPException(401, "Incorrect email or password")
     return {"access_token": create_token(user.id), "token_type": "bearer"}
+
+
+# ---------- Wallet (sandbox money only) ----------
+
+@app.get("/wallet")
+def my_wallet(
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    wallet = get_wallet(db, current_user.id)
+    return {
+        "balance_rupees": get_balance(db, wallet.id) / 100,
+        "note": "Sandbox money only",
+    }
+
+
+class TopUpRequest(BaseModel):
+    amount_rupees: int = Field(gt=0, le=5000)
+
+
+@app.post("/wallet/topup")
+def topup(
+    req: TopUpRequest,
+    idempotency_key: str = Header(...),
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    wallet = get_wallet(db, current_user.id)
+    funding = get_system_account(db, "sandbox_funding")
+    amount = req.amount_rupees * 100
+    key = f"topup:{current_user.id}:{idempotency_key}"
+    try:
+        tx, created = post_transaction(
+            db, "sandbox_topup",
+            [(funding.id, -amount), (wallet.id, amount)],
+            idempotency_key=key,
+        )
+        db.commit()
+    except IntegrityError:
+        db.rollback()
+        raise HTTPException(409, "This Idempotency-Key is already being processed")
+    except LedgerError as e:
+        db.rollback()
+        raise HTTPException(400, str(e))
+    return {
+        "transaction_id": tx.id,
+        "duplicate": not created,
+        "balance_rupees": get_balance(db, wallet.id) / 100,
+    }
+
+
+# ---------- Bookings ----------
 
 class BookingRequest(BaseModel):
     item_id: int
