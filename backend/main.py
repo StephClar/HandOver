@@ -1,4 +1,5 @@
-from datetime import date
+from datetime import date, datetime, timezone
+from geo import distance_km, delivery_fee_paise, demo_travel_seconds, MAX_DELIVERY_KM
 from fastapi import FastAPI, Depends, HTTPException, Header
 from fastapi.security import OAuth2PasswordRequestForm
 from pydantic import BaseModel, Field
@@ -163,6 +164,24 @@ class BookingRequest(BaseModel):
     item_id: int
     start_date: date
     end_date: date
+    fulfilment: str = Field(default="pickup", pattern="^(pickup|delivery)$")
+    delivery_lat: float | None = None
+    delivery_lng: float | None = None
+
+
+@app.get("/delivery/quote")
+def delivery_quote(
+    item_id: int, lat: float, lng: float, db: Session = Depends(get_db),
+):
+    item = db.get(Item, item_id)
+    if not item:
+        raise HTTPException(404, "Item not found")
+    km = distance_km(item.latitude, item.longitude, lat, lng)
+    return {
+        "distance_km": round(km, 1),
+        "available": km <= MAX_DELIVERY_KM,
+        "fee_rupees": delivery_fee_paise(km) / 100,
+    }
 
 
 @app.post("/bookings", status_code=201)
@@ -180,6 +199,15 @@ def create_booking(
     if item.owner_id == current_user.id:
         raise HTTPException(400, "You cannot book your own item")
 
+    fee = 0
+    if req.fulfilment == "delivery":
+        if req.delivery_lat is None or req.delivery_lng is None:
+            raise HTTPException(400, "Choose a delivery location on the map")
+        km = distance_km(item.latitude, item.longitude, req.delivery_lat, req.delivery_lng)
+        if km > MAX_DELIVERY_KM:
+            raise HTTPException(400, f"Delivery is limited to {MAX_DELIVERY_KM} km in this demo")
+        fee = delivery_fee_paise(km)
+
     days = (req.end_date - req.start_date).days + 1
     booking = Booking(
         item_id=item.id,
@@ -189,6 +217,10 @@ def create_booking(
         status="requested",
         rent_paise=item.price_per_day_paise * days,
         deposit_paise=item.deposit_paise,
+        fulfilment=req.fulfilment,
+        delivery_lat=req.delivery_lat if req.fulfilment == "delivery" else None,
+        delivery_lng=req.delivery_lng if req.fulfilment == "delivery" else None,
+        delivery_fee_paise=fee,
     )
     db.add(booking)
     try:
@@ -203,17 +235,20 @@ def create_booking(
         "booking_id": booking.id,
         "status": booking.status,
         "days": days,
+        "fulfilment": booking.fulfilment,
         "rent_rupees": booking.rent_paise / 100,
         "deposit_rupees": booking.deposit_paise / 100,
+        "delivery_fee_rupees": booking.delivery_fee_paise / 100,
+        "total_rupees": (booking.rent_paise + booking.deposit_paise + booking.delivery_fee_paise) / 100,
     }
-    
+
+
 @app.post("/bookings/{booking_id}/pay")
 def pay_booking(
     booking_id: int,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ):
-    # Lock the booking row so two simultaneous "pay" clicks cannot both run
     booking = (
         db.query(Booking).filter(Booking.id == booking_id).with_for_update().first()
     )
@@ -225,11 +260,14 @@ def pay_booking(
     wallet = get_wallet(db, current_user.id)
     escrow = get_system_account(db, "escrow")
     deposit_hold = get_system_account(db, "deposit_hold")
-    total = booking.rent_paise + booking.deposit_paise
+    revenue = get_system_account(db, "platform_revenue")
+    total = booking.rent_paise + booking.deposit_paise + booking.delivery_fee_paise
 
     entries = [(wallet.id, -total), (escrow.id, booking.rent_paise)]
     if booking.deposit_paise > 0:
         entries.append((deposit_hold.id, booking.deposit_paise))
+    if booking.delivery_fee_paise > 0:
+        entries.append((revenue.id, booking.delivery_fee_paise))
 
     try:
         post_transaction(
@@ -238,6 +276,12 @@ def pay_booking(
             booking_id=booking.id,
         )
         booking.status = "confirmed"
+        if booking.fulfilment == "delivery":
+            item = db.get(Item, booking.item_id)
+            km = distance_km(item.latitude, item.longitude,
+                             booking.delivery_lat, booking.delivery_lng)
+            booking.dispatched_at = datetime.now(timezone.utc)
+            booking.delivery_seconds = demo_travel_seconds(km)
         db.commit()
     except LedgerError as e:
         db.rollback()
@@ -251,8 +295,8 @@ def pay_booking(
         "status": booking.status,
         "paid_rupees": total / 100,
         "wallet_balance_rupees": get_balance(db, wallet.id) / 100,
+        "delivery_started": booking.dispatched_at is not None,
     }
-
 
 @app.get("/bookings/mine")
 def my_bookings(
@@ -274,3 +318,65 @@ def my_bookings(
         }
         for b in bookings
     ]
+
+@app.get("/bookings/{booking_id}/tracking")
+def tracking(
+    booking_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    booking = db.get(Booking, booking_id)
+    if not booking or booking.renter_id != current_user.id:
+        raise HTTPException(404, "Booking not found")
+    if booking.fulfilment != "delivery" or booking.dispatched_at is None:
+        raise HTTPException(400, "This booking has no delivery in progress")
+
+    item = db.get(Item, booking.item_id)
+    dispatched = booking.dispatched_at
+    if dispatched.tzinfo is None:
+        dispatched = dispatched.replace(tzinfo=timezone.utc)
+
+    elapsed = (datetime.now(timezone.utc) - dispatched).total_seconds()
+    progress = min(max(elapsed / booking.delivery_seconds, 0.0), 1.0)
+
+    if progress >= 1:
+        stage = "Arrived"
+    elif progress < 0.1:
+        stage = "Rider picked up your item"
+    else:
+        stage = "On the way"
+
+    return {
+        "stage": stage,
+        "progress": round(progress, 3),
+        "remaining_seconds": max(int(booking.delivery_seconds - elapsed), 0),
+        "start": {"lat": item.latitude, "lng": item.longitude},
+        "end": {"lat": booking.delivery_lat, "lng": booking.delivery_lng},
+        "rider": {
+            "lat": item.latitude + (booking.delivery_lat - item.latitude) * progress,
+            "lng": item.longitude + (booking.delivery_lng - item.longitude) * progress,
+        },
+        "simulated": True,
+    }
+
+
+@app.post("/bookings/{booking_id}/received")
+def mark_received(
+    booking_id: int,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+):
+    booking = (
+        db.query(Booking).filter(Booking.id == booking_id).with_for_update().first()
+    )
+    if not booking or booking.renter_id != current_user.id:
+        raise HTTPException(404, "Booking not found")
+    if booking.status != "confirmed":
+        raise HTTPException(409, f"Booking is {booking.status}")
+    if booking.fulfilment == "delivery":
+        elapsed = (datetime.now(timezone.utc) - booking.dispatched_at).total_seconds()
+        if elapsed < booking.delivery_seconds:
+            raise HTTPException(409, "Your item hasn't arrived yet")
+    booking.status = "handed_over"
+    db.commit()
+    return {"booking_id": booking.id, "status": booking.status}

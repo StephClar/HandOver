@@ -38,6 +38,12 @@ class Booking(Base):
     status: Mapped[str] = mapped_column(default="requested")
     rent_paise: Mapped[int]
     deposit_paise: Mapped[int]
+    fulfilment: Mapped[str] = mapped_column(default="pickup")
+    delivery_lat: Mapped[float | None]
+    delivery_lng: Mapped[float | None]
+    delivery_fee_paise: Mapped[int] = mapped_column(default=0)
+    dispatched_at: Mapped[datetime | None]
+    delivery_seconds: Mapped[int | None]
     created_at: Mapped[datetime] = mapped_column(server_default="now()")
     
 class Account(Base):
@@ -61,7 +67,8 @@ class LedgerEntry(Base):
     transaction_id: Mapped[int] = mapped_column(ForeignKey("ledger_transactions.id"))
     account_id: Mapped[int] = mapped_column(ForeignKey("accounts.id"))
     amount_paise: Mapped[int]
-    created_at: Mapped[datetime] = mapped_column(server_default="now()")    
+    created_at: Mapped[datetime] = mapped_column(server_default="now()")
+        
     
     
     
